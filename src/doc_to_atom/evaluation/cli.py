@@ -205,14 +205,22 @@ def score_rows(rows: list[dict], *, refusal_literal: str = "unanswerable") -> di
 
 @torch.inference_mode()
 def generate_rows(
-    system, tokenizer, records, config, *, engine_factory=QueryEngine, memory_builder=_memory
+    system, tokenizer, records, config, *, engine_factory=QueryEngine, memory_builder=_memory,
+    reader_mode: str = "compiled",
 ) -> list[dict]:
+    if reader_mode not in {"compiled", "atom_text"}:
+        raise ValueError("reader_mode must be compiled or atom_text")
     engine = engine_factory(
         system.base_model, tokenizer, system.encoder, system.router,
         system.composer, system.injector,
     )
     rows = []
     top_k = int(config.get("evaluation", {}).get("routing_recall_k", 8))
+    answer_options = {}
+    if reader_mode == "atom_text":
+        answer_options = {
+            "reader_mode": reader_mode, "max_atom_tokens": config["data"]["max_atom_tokens"],
+        }
     for record in records:
         bank = memory_builder(system, tokenizer, record, config)
         for qa in record.qa_pairs:
@@ -222,6 +230,7 @@ def generate_rows(
             result = engine.answer(
                 qa.question, bank, top_k=top_k,
                 max_new_tokens=config["evaluation"]["max_new_tokens"],
+                **answer_options,
             )
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
@@ -235,6 +244,13 @@ def generate_rows(
                 "prediction": result["prediction"],
                 "raw_generation": result.get("raw_generation"),
                 "stop_reason": result.get("stop_reason"),
+                "generation_diagnostics": result.get("generation_diagnostics"),
+                "reader_mode": reader_mode,
+                "evidence_mode": "token_context" if reader_mode == "atom_text" else "parameter_memory",
+                "compiled_memory_used": reader_mode == "compiled",
+                "null_weight_applied_to_generation": reader_mode == "compiled",
+                "reader_protocol": result.get("reader_protocol"),
+                "context_token_count": result.get("context_token_count"),
                 "gold": list(qa.answers),
                 "gold_atom_ids": list(qa.gold_atom_ids),
                 "is_irrelevant": qa.is_irrelevant,
@@ -274,6 +290,10 @@ def main() -> None:
     parser.add_argument("--output", help="Predictions JSONL to create")
     parser.add_argument("--split", choices=["validation", "test", "all"], default="validation")
     parser.add_argument("--no-reranker", action="store_true")
+    parser.add_argument(
+        "--reader-mode", choices=["compiled", "atom_text"], default="compiled",
+        help="compiled is parameter memory; atom_text is opt-in token evidence, not compression",
+    )
     parser.add_argument("--wandb-mode", choices=["disabled", "offline", "online"], default="disabled")
     parser.add_argument("--wandb-project", default="doc-to-atom")
     args = parser.parse_args()
@@ -283,7 +303,12 @@ def main() -> None:
 def evaluate_checkpoint(args: argparse.Namespace) -> dict:
     """Generate/score predictions without invoking argparse or a shell process."""
 
+    reader_mode = getattr(args, "reader_mode", "compiled")
+    if reader_mode not in {"compiled", "atom_text"}:
+        raise ValueError("reader_mode must be compiled or atom_text")
     if args.predictions:
+        if reader_mode != "compiled":
+            raise ValueError("--reader-mode selects generation only; score saved reader provenance as-is")
         if any((args.config, args.checkpoint, args.output)):
             raise ValueError("--predictions cannot be combined with generation arguments")
         if bool(args.data) != bool(args.source):
@@ -328,7 +353,10 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict:
         system.eval()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
-        rows = generate_rows(system, tokenizer, records, config)
+        if reader_mode == "compiled":
+            rows = generate_rows(system, tokenizer, records, config)
+        else:
+            rows = generate_rows(system, tokenizer, records, config, reader_mode=reader_mode)
         source_fingerprint = hashlib.sha256(Path(args.source).read_bytes()).hexdigest()
         atomized_fingerprint = hashlib.sha256(Path(args.data).read_bytes()).hexdigest()
         settings = {
@@ -337,14 +365,24 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict:
             "routing_recall_k": config["evaluation"].get("routing_recall_k", 8),
             "reranker": not args.no_reranker,
             "refusal_literal": "unanswerable",
+            "reader_mode": reader_mode,
+            "evidence_mode": "token_context" if reader_mode == "atom_text" else "parameter_memory",
+            "compiled_memory_used": reader_mode == "compiled",
+            "null_weight_applied_to_generation": reader_mode == "compiled",
         }
+        if reader_mode == "atom_text":
+            settings["max_atom_tokens"] = config["data"]["max_atom_tokens"]
         for row in rows:
             row["checkpoint_step"] = state.optimizer_step
             row["config_fingerprint"] = config_fingerprint(config)
             row["source_fingerprint"] = source_fingerprint
             row["atomized_fingerprint"] = atomized_fingerprint
             row["generation_protocol"] = "short_answer_v1"
-            row["prompt_id"] = "doc2atom_qa_v1"
+            row["prompt_id"] = "doc2atom_atom_text_v1" if reader_mode == "atom_text" else "doc2atom_qa_v1"
+            row["reader_mode"] = reader_mode
+            row["evidence_mode"] = settings["evidence_mode"]
+            row["compiled_memory_used"] = settings["compiled_memory_used"]
+            row["null_weight_applied_to_generation"] = settings["null_weight_applied_to_generation"]
             row["scoring_protocol"] = "squad_v1_multiref"
             row["evaluation_settings"] = settings
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -358,6 +396,7 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict:
         for key in (
             "checkpoint_step", "config_fingerprint", "source_fingerprint",
             "atomized_fingerprint", "generation_protocol", "evaluation_settings",
+            "reader_mode", "evidence_mode", "compiled_memory_used", "null_weight_applied_to_generation",
         ):
             values = [row.get(key) for row in rows]
             if any(value != values[0] for value in values[1:]):
@@ -371,6 +410,10 @@ def evaluate_checkpoint(args: argparse.Namespace) -> dict:
         summary["atomized_fingerprint"] = atomized_fingerprint
         summary["generation_protocol"] = "short_answer_v1"
         summary["evaluation_settings"] = settings
+        summary["reader_mode"] = reader_mode
+        summary["evidence_mode"] = settings["evidence_mode"]
+        summary["compiled_memory_used"] = settings["compiled_memory_used"]
+        summary["null_weight_applied_to_generation"] = settings["null_weight_applied_to_generation"]
         summary["peak_vram_bytes"] = (
             torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
         )

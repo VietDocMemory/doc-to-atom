@@ -62,10 +62,16 @@ def generate_short_answer(
     )
     generated_ids = output[0, prompt_length:]
     raw_generation = tokenizer.decode(generated_ids, skip_special_tokens=True)
-    eos_id = getattr(tokenizer, "eos_token_id", None)
+    token_ids = generated_ids.tolist()
+    eos_value = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    if eos_value is None:
+        eos_value = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos_value, torch.Tensor):
+        eos_value = eos_value.reshape(-1).tolist()
+    eos_ids = [eos_value] if isinstance(eos_value, int) else list(eos_value or [])
     stop_reason = (
         "answer_line" if _completed_answer_line(raw_generation) else
-        "eos" if eos_id is not None and eos_id in generated_ids.tolist() else
+        "eos" if any(token in eos_ids for token in token_ids) else
         "max_new_tokens" if len(generated_ids) >= max_new_tokens else
         "model_stop"
     )
@@ -74,4 +80,13 @@ def generate_short_answer(
         "raw_generation": raw_generation,
         "stop_reason": stop_reason,
         "generation_protocol": GENERATION_PROTOCOL,
+        "generation_diagnostics": {
+            "version": 1,
+            "prompt_token_count": prompt_length,
+            "generated_token_ids": token_ids,
+            "decoded_with_special_tokens": tokenizer.decode(generated_ids, skip_special_tokens=False),
+            "effective_eos_token_ids": eos_ids,
+            "first_generated_token_id": token_ids[0] if token_ids else None,
+            "empty_prediction": not bool(_first_answer_line(raw_generation)),
+        },
     }
