@@ -126,3 +126,22 @@ The upstream repository linked by the paper was audited at commit
 `0848bda2aaef69b375436e24a30c8469a3f0560c`; it contained only a two-line
 README, so no upstream implementation or checkpoint was available to reuse.
 
+
+
+### Resume full SQuAD v2 annotation on Molab
+
+Open the repository's notebook.py in the Molab Python environment and use
+**Chạy / tiếp tục SQuAD v2 full**. The runner uses Qwen/Qwen3-14B with an
+8192-token completion budget. Keep the exact raw JSONL and the existing directory
+under outputs/annotation_runs together. The notebook uses the reviewed annotation
+pilot, span-compaction QC report, and reviewed XML/evidence pilot. The runner checks
+that their provenance matches the run before it accepts new work. The run lock
+prevents two kernels from writing the same checkpoints.
+
+To enable direct checkpoint backup, install gdrive-fsspec in the notebook's
+Python environment, connect Google Drive from the notebook, and enter the Drive
+folder ID in the form or set SQUAD_DRIVE_FOLDER_ID in the environment. The worker
+checks every three minutes and backs up only newly committed records. It logs to
+outputs/checkpoint_drive_backup/backup.log. Keep the base archive and all subsequent
+archives to restore the checkpoint set. The backup runs while the Molab machine is
+alive and can be started again from the same notebook after a restart.

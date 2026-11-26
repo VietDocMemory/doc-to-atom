@@ -352,5 +352,83 @@ def _(json, mo, output_dir):
     return
 
 
+
+@app.cell(hide_code=True)
+def squad_v2_settings(mo, repo_dir):
+    import os as _squad_os
+
+    _runs = repo_dir / "outputs/annotation_runs"
+
+    def _latest(pattern, report):
+        return next(
+            (str(path.relative_to(repo_dir)) for path in sorted(_runs.glob(pattern), reverse=True)
+             if (path / report).is_file()),
+            "",
+        )
+
+    squad_drive_connect = mo.ui.run_button(label="Kết nối Google Drive từ Molab")
+    squad_drive_state = {"fs": None}
+    _fields = {
+        "raw": mo.ui.text(label='Dữ liệu gốc JSONL', value="data/squad_v2_full_raw.jsonl", full_width=True),
+        "atoms": mo.ui.text(label='Output atoms JSONL', value="data/squad_v2_full_qwen3_14b_atoms.jsonl", full_width=True),
+        "pilot": mo.ui.text(label='Thư mục pilot đã duyệt', value=_latest("squad_offsets_v5_pilot_*", "semantic_review.json"), full_width=True),
+        "span": mo.ui.text(label='Báo cáo thu gọn span', value=_latest("squad_span_compaction_pilot_*", "qc.json"), full_width=True),
+        "repair": mo.ui.text(label='Thư mục pilot sửa XML và evidence', value=_latest("squad_evidence_repair_pilot_*", "review.json"), full_width=True),
+        "drive": mo.ui.text(label='Google Drive folder ID (tùy chọn)', value=_squad_os.getenv("SQUAD_DRIVE_FOLDER_ID", ""), full_width=True),
+    }
+    squad_v2_form = mo.md("{raw}\n\n{atoms}\n\n{pilot}\n\n{span}\n\n{repair}\n\n{drive}").batch(
+        **_fields
+    ).form(label="Qwen3-14B · SQuAD v2 full", submit_button_label="Chạy / tiếp tục SQuAD v2 full")
+    mo.output.append(mo.md("## SQuAD v2 full · atomization"))
+    mo.output.append(squad_drive_connect)
+    mo.output.append(squad_v2_form)
+    return squad_drive_connect, squad_drive_state, squad_v2_form
+
+
+@app.cell(hide_code=True)
+def squad_v2_connect_drive(mo, squad_drive_connect, squad_drive_state):
+    mo.stop(not squad_drive_connect.value)
+    from gdrive_fsspec import GoogleDriveFileSystem
+
+    squad_drive_state["fs"] = GoogleDriveFileSystem(use_listings_cache=False, skip_instance_cache=True,
+                                                   auth_kwargs={"use_local_webserver": False})
+    mo.output.append(mo.md("Đã kết nối Google Drive."))
+    return
+
+
+@app.cell(hide_code=True)
+def squad_v2_run(mo, repo_dir, squad_v2_form, squad_v2_runtime):
+    mo.stop(squad_v2_form.value is None)
+    from functools import partial
+    from doc_to_atom.runtime.squad_annotation import run_squad_offset_full
+
+    _config = squad_v2_form.value
+    _required = ("raw", "atoms", "pilot", "span", "repair")
+    if any(not _config[key].strip() for key in _required):
+        raise ValueError("Điền đường dẫn dữ liệu, output và ba báo cáo pilot đã xác minh.")
+    _paths = {key: (repo_dir / _config[key].strip()).resolve() for key in _required}
+    _span_report = _paths["span"] / "qc.json" if _paths["span"].is_dir() else _paths["span"]
+    _folder_id = _config["drive"].strip()
+    _backup = None
+    if _folder_id:
+        from doc_to_atom.runtime.squad_checkpoint_backup import start_checkpoint_backup
+
+        _backup = partial(start_checkpoint_backup, repo_dir, folder_id=_folder_id)
+    _squad_dir = run_squad_offset_full(
+        _paths["raw"], _paths["atoms"], repo_dir,
+        squad_v2_runtime, "Qwen/Qwen3-14B", 8192,
+        _paths["pilot"], span_compaction_report=_span_report,
+        evidence_repair_pilot=_paths["repair"], on_run_start=_backup,
+    )
+    mo.output.append(mo.md(f"Checkpoint ở `{_squad_dir}`."))
+    return
+
+
+@app.cell(hide_code=True)
+def squad_v2_runtime_state():
+    squad_v2_runtime = {"bundle": None, "annotator": None, "busy": False}
+    return (squad_v2_runtime,)
+
+
 if __name__ == "__main__":
     app.run()
